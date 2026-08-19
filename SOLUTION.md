@@ -1,77 +1,81 @@
 # Solution
 
-## What was broken
+## 1. What was broken
 
-There were three separate issues in the ingestion path.
+### Duplicate webhook processing
+- `Service.Ingest` used a non-atomic `EventExists -> InsertEvent` flow.
+- `events.event_id` had only a non-unique index.
+- Concurrent requests with the same `event_id` could both pass the existence check.
+- This resulted in duplicate `events` rows and repeated call/stat updates.
+- Root cause: deduplication depended on application-level timing instead of a database constraint.
 
-First, duplicate webhooks were not handled safely. The code checked whether an
-`event_id` already existed and then inserted the event in a separate operation.
-Since `event_id` was not unique in the database, two requests arriving at the
-same time could both pass the check and insert the same event. That also caused
-the call and account statistics to be updated more than once.
+### Recording processing
+- Recording processing was started in a background goroutine.
+- The goroutine reused the HTTP request context.
+- The request context could be cancelled after the handler returned.
+- The resulting database update could fail, while the error was discarded.
+- The webhook could therefore return `200` even when `recording_processed` was not updated.
+- The goroutine was also not tracked by the server, so in-flight recording work could be lost during shutdown/deployment.
 
-Second, recording processing was started in a background goroutine using the
-HTTP request context. Once the request finished, that context could be
-cancelled, causing the recording update to fail. The error was ignored, so the
-webhook could still return success even though the recording was not marked
-processed. The goroutine was also not tracked by the server, so in-flight
-recording work could be lost during a deployment.
+### In-memory stats race
+- `stats.Cache` is shared across concurrent HTTP handlers.
+- `Cache.Get` used the mutex, but `Cache.Record` modified shared state without locking.
+- Concurrent webhook processing could therefore lose counter updates and trigger data races.
+- Durable PostgreSQL stats could remain correct while `GET /accounts/{id}/stats` returned stale/incorrect in-memory values.
 
-Finally, the in-memory stats cache was shared by all HTTP handlers, but
-`Record` did not lock its writes. Concurrent webhooks could therefore lose
-increments and trigger data races.
+## 2. Idempotency strategy
 
-## Idempotency
+- PostgreSQL is used as the source of truth for webhook deduplication.
+- Added a unique index on `events.event_id`.
+- Replaced the separate existence check with:
+  `INSERT ... ON CONFLICT (event_id) DO NOTHING`.
+- Event insertion, call upsert, and durable account-stat update are performed in a single PostgreSQL transaction.
+- `ApplyEvent` reports whether a new event was actually inserted.
+- The in-memory stats cache is updated only when a new event is applied.
 
-I used PostgreSQL for deduplication rather than Redis because PostgreSQL already
-stores the event and the other durable state involved in processing it.
+### Concurrent duplicate behavior
 
-A unique index was added on `events.event_id`. Ingestion now attempts the event
-insert with `ON CONFLICT DO NOTHING`, and the event insert, call update, and
-durable account-stat update happen in the same transaction.
+- First request successfully inserts the `event_id` and applies all side effects.
+- Concurrent/later requests hit the unique constraint and become no-ops.
+- Call statistics are therefore incremented only once.
+- Transaction rollback prevents partial durable state if processing fails before commit.
+- Same `event_id` with different payloads follows first-write-wins behavior.
 
-This makes the database decide which concurrent delivery wins instead of
-depending on a separate existence check. If the event is inserted, the call
-and stats are applied. If the event already exists, the request is treated as
-a duplicate and those effects are not applied again.
+### Why PostgreSQL instead of Redis?
 
-The in-memory stats cache is updated only when a new event was actually
-applied.
+- PostgreSQL already stores the durable event/call/statistics state.
+- The unique constraint and transaction provide the required atomicity.
+- Redis would introduce a second consistency boundary.
+- Redis eviction/TTL and Redis/PostgreSQL failure ordering would add additional failure cases.
+- Redis was therefore unnecessary for correctness-critical deduplication.
 
-I considered using Redis for deduplication, but that would make correctness
-depend on two separate systems. It would also introduce additional failure
-cases around Redis eviction or a Redis/PostgreSQL mismatch. Since the event is
-already stored in PostgreSQL, keeping the idempotency check there was simpler.
+- Existing databases containing duplicate `event_id` values must be cleaned before applying the unique-index migration.
+- The migration intentionally fails instead of silently deleting historical data.
 
-For an existing database, duplicate `event_id` rows would need to be cleaned
-up before applying the unique-index migration. The migration intentionally
-fails instead of deleting existing data automatically.
+## 3. Recording and lifecycle
 
-## Recording and lifecycle
+- Recording processing was changed from detached background work to synchronous processing before acknowledging the webhook.
+- Processing failures are logged and returned as non-2xx responses.
+- The provider can therefore retry failed recording processing.
+- Retries remain safe because event ingestion is idempotent:
+  - event/call/stats are not applied again
+  - recording processing can be retried
+- No untracked recording goroutine remains after a successful response.
+- This prevents acknowledged in-flight recording work from being lost during deployment.
 
-Recording processing is now completed before returning a successful response.
-If processing fails, the error is logged and the webhook returns a non-2xx
-response so the provider can retry it.
+### Tradeoff
 
-A retry is safe because the event is already idempotent: the retry does not
-increment the call statistics again, but it can retry the recording update.
+- Synchronous recording processing increases webhook latency.
+- For a production system with heavier recording work, I would use a durable queue with explicitly managed workers and shutdown handling.
 
-This also removes the deployment problem because there is no longer an
-untracked recording goroutine that can disappear when the process stops.
+## 4. 10,000 webhooks/second
 
-The tradeoff is that webhook latency is now slightly higher because the
-recording work is synchronous. In a production system with heavier recording
-work, I would move this to a durable queue with workers and make the worker
-lifecycle explicit.
-
-## At 10,000 webhooks/second
-
-I would keep the database as the durable idempotency boundary, but move
-non-critical work such as recording processing to a durable queue. The
-ingestion service could then remain stateless and scale horizontally behind a
-load balancer, with separate workers consuming the queue.
-
-I would also look at database connection-pool sizing, write throughput,
-backpressure, and metrics before deciding whether partitioning or sharding was
-necessary. Redis could still be useful for caching or other non-authoritative
-work, but I would not use it as the source of truth for event deduplication.
+- Keep PostgreSQL as the durable idempotency boundary.
+- Run stateless ingestion instances behind a load balancer.
+- Move recording processing to a durable queue/stream.
+- Horizontally scale recording workers.
+- Add backpressure and queue monitoring.
+- Tune PostgreSQL connection pools and write throughput.
+- Add metrics/tracing around ingestion latency, duplicate rate, failures, and queue depth.
+- Evaluate partitioning/sharding only after measuring the actual database bottleneck.
+- Redis could be used for non-authoritative caching/coordination, but not as the correctness boundary for deduplication.
