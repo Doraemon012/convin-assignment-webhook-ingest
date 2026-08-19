@@ -34,8 +34,7 @@ func (s *Service) Stats(accountID string) stats.AccountStats {
 	return s.cache.Get(accountID)
 }
 
-// Ingest stores a delivery and kicks off processing. Processing runs
-// asynchronously so the provider gets a fast acknowledgement.
+// Ingest stores a delivery and processes its recording before acknowledging it.
 func (s *Service) Ingest(ctx context.Context, evt Event) error {
 	payload, err := json.Marshal(evt)
 	if err != nil {
@@ -58,19 +57,25 @@ func (s *Service) Ingest(ctx context.Context, evt Event) error {
 	}
 	if !applied {
 		s.log.Info("duplicate delivery ignored", "event_id", evt.EventID)
-		return nil
+		return s.processRecordingIfPresent(ctx, rec)
 	}
 	s.cache.Record(rec.AccountID, rec.DurationSec)
 
-	// Recordings are slow to fetch, so that part does not block the provider.
-	if rec.RecordingURL != "" {
-		go func() {
-			if err := s.processRecording(ctx, rec); err != nil {
-				// TODO: handle
-			}
-		}()
-	}
+	return s.processRecordingIfPresent(ctx, rec)
+}
 
+func (s *Service) processRecordingIfPresent(ctx context.Context, rec store.Event) error {
+	if rec.RecordingURL == "" {
+		return nil
+	}
+	if err := s.processRecording(ctx, rec); err != nil {
+		s.log.Error("recording processing failed",
+			"event_id", rec.EventID,
+			"call_id", rec.CallID,
+			"err", err,
+		)
+		return err
+	}
 	return nil
 }
 

@@ -62,6 +62,24 @@ func TestWebhookStoresEventAndCall(t *testing.T) {
 	}
 }
 
+func TestWebhookMarksRecordingProcessed(t *testing.T) {
+	srv, st := testutil.NewServer(t)
+	eventID, callID, accountID := testutil.IDs(t, st)
+
+	if resp := post(t, srv.URL+"/webhooks/calls", eventJSON(eventID, callID, accountID)); resp.StatusCode != http.StatusOK {
+		t.Fatalf("got %d, want 200", resp.StatusCode)
+	}
+
+	var processed bool
+	if err := st.Pool().QueryRow(context.Background(),
+		`SELECT recording_processed FROM calls WHERE call_id = $1`, callID).Scan(&processed); err != nil {
+		t.Fatalf("read recording state: %v", err)
+	}
+	if !processed {
+		t.Fatal("expected recording to be marked processed")
+	}
+}
+
 func TestDuplicateDeliveryIsIgnored(t *testing.T) {
 	srv, st := testutil.NewServer(t)
 	eventID, callID, accountID := testutil.IDs(t, st)
