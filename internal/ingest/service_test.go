@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/convin/webhook-ingest/internal/testutil"
@@ -80,5 +81,55 @@ func TestDuplicateDeliveryIsIgnored(t *testing.T) {
 	}
 	if n != 1 {
 		t.Fatalf("stored %d copies of %s, want 1", n, eventID)
+	}
+}
+
+func TestConcurrentDuplicateDeliveriesAreAppliedOnce(t *testing.T) {
+	srv, st := testutil.NewServer(t)
+	eventID, callID, accountID := testutil.IDs(t, st)
+	body := eventJSON(eventID, callID, accountID)
+
+	const deliveries = 32
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	responses := make(chan int, deliveries)
+
+	for i := 0; i < deliveries; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			resp := post(t, srv.URL+"/webhooks/calls", body)
+			responses <- resp.StatusCode
+		}()
+	}
+
+	close(start)
+	wg.Wait()
+	close(responses)
+
+	for status := range responses {
+		if status != http.StatusOK {
+			t.Fatalf("got status %d, want 200", status)
+		}
+	}
+
+	ctx := context.Background()
+	var eventCount int
+	if err := st.Pool().QueryRow(ctx,
+		`SELECT count(*) FROM events WHERE event_id = $1`, eventID).Scan(&eventCount); err != nil {
+		t.Fatalf("count events: %v", err)
+	}
+	if eventCount != 1 {
+		t.Fatalf("stored %d copies of %s, want 1", eventCount, eventID)
+	}
+
+	var callCount int64
+	if err := st.Pool().QueryRow(ctx,
+		`SELECT call_count FROM account_stats WHERE account_id = $1`, accountID).Scan(&callCount); err != nil {
+		t.Fatalf("read account stats: %v", err)
+	}
+	if callCount != 1 {
+		t.Fatalf("account stats call count is %d, want 1", callCount)
 	}
 }
